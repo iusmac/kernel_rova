@@ -270,6 +270,7 @@ struct smb358_charger {
 	int			charging_disabled;
 	int			fastchg_current_max_ma;
 	unsigned long		batt_full_settle_jiffies;
+	bool			batt_full_latched;
 
 	int			psy_usb_ma;
 
@@ -1214,12 +1215,17 @@ static int smb358_get_prop_batt_status(struct smb358_charger *chip)
 				jiffies, chip->batt_full_settle_jiffies);
 
 		if (soc == 100 || time_after(jiffies, chip->batt_full_settle_jiffies +
-					msecs_to_jiffies(90 * 1000)))
+					msecs_to_jiffies(90 * 1000))) {
+			chip->batt_full_latched = true;
 			return POWER_SUPPLY_STATUS_FULL;
-		else /* H/W is bouncing/settling. Mask it from the system for now. */
+		} else /* H/W is bouncing/settling. Mask it from the system for now. */
 			return POWER_SUPPLY_STATUS_CHARGING;
-	} else {
+	} else if (!chip->chg_present || !chip->power_ok || soc < 95) {
+		/* Clear sticky full state if unplugged or if battery genuinely drained under load */
+		chip->batt_full_latched = false;
 		chip->batt_full_settle_jiffies = 0;
+	} else if (chip->batt_full_latched) {
+		return POWER_SUPPLY_STATUS_FULL;
 	}
 
 	if ((reg & STATUS_C_CHARGING_MASK) &&
