@@ -49,7 +49,7 @@
 #define CW2015_MASK_SOC         	GENMASK(12, 0)
 
 
-#define BATTERY_UP_MAX_CHANGE   	180
+#define BATTERY_UP_MAX_CHANGE   	600
 #define BATTERY_DOWN_MAX_CHANGE		120
 #define BATTERY_DOWN_CHANGE   	60
 #define BATTERY_DOWN_MIN_CHANGE_RUN 	30
@@ -87,6 +87,7 @@ struct cw_battery {
 	int suspend_resume_mark;
 #endif
 	int charger_mode;
+	int charge_type;
 	int charger_init_mode;
 	int capacity;
 	int voltage;
@@ -105,6 +106,9 @@ struct cw_battery {
 	long last_estimated_charging_current_time;
 
 	struct notifier_block charger_nb;
+
+	unsigned int battery_up_credits;
+	unsigned long last_poll_time;
 };
 
 
@@ -380,6 +384,9 @@ static void cw_update_time_member_capacity_change(struct cw_battery *cw_bat)
 	cw_bat->sleep_time_capacity_change = new_sleep_time;
 }
 
+#define BATTERY_CREDIT_UP_RATE_FAST		100	/* 1.0x speed */
+#define BATTERY_CREDIT_UP_RATE_SLOW		70	/* 0.7x speed (Taper/Trickle) */
+#define BATTERY_UP_MAX_CREDITS	(BATTERY_UP_MAX_CHANGE / 2 * 100)
 static int cw_get_capacity(struct cw_battery *cw_bat)
 {
 
@@ -391,11 +398,11 @@ static int cw_get_capacity(struct cw_battery *cw_bat)
 	long new_run_time;
 	long new_sleep_time;
 	long capacity_or_aconline_time;
+	long dt_poll_time;
 	int allow_change;
 	int allow_capacity;
 	static int jump_flag;
 	static int reset_loop;
-	int battery_up_max_change = BATTERY_UP_MAX_CHANGE;
 	u8 reset_val;
 
 	ret = cw_i2c_read(cw_bat->client, REG_SOC, reg_val, 2);
@@ -441,6 +448,11 @@ static int cw_get_capacity(struct cw_battery *cw_bat)
 	get_monotonic_boottime(&ts);
 	new_sleep_time = ts.tv_sec - new_run_time;
 
+	dt_poll_time = (new_run_time + new_sleep_time) - cw_bat->last_poll_time;
+	cw_bat->last_poll_time = new_run_time + new_sleep_time;
+	if (dt_poll_time == cw_bat->last_poll_time)
+		dt_poll_time = 0;
+
 	/* case 1 : avoid swing */
 	if (((cw_bat->charger_mode > 0) &&
 		 (cw_capacity <= cw_bat->capacity - 1) &&
@@ -455,32 +467,44 @@ static int cw_get_capacity(struct cw_battery *cw_bat)
 	}
 
 	/* case 2 : avoid no charge full */
-	if ((cw_bat->charger_mode > 0) && (cw_capacity >= 95) && (cw_bat->capacity >= 95)) {
+	if ((cw_bat->charger_mode > 0) && (cw_capacity >= 90) && (cw_bat->capacity >= 90)) {
 		pr_debug("%s: Fixing no charge full. cw_capacity=%d, cw_bat_capacity=%d\n",
 				__func__, cw_capacity, cw_bat->capacity);
 		capacity_or_aconline_time = (cw_bat->sleep_time_capacity_change > cw_bat->sleep_time_charge_start) ?
 		                            cw_bat->sleep_time_capacity_change : cw_bat->sleep_time_charge_start;
 		capacity_or_aconline_time += (cw_bat->run_time_capacity_change > cw_bat->run_time_charge_start) ?
 		                            cw_bat->run_time_capacity_change : cw_bat->run_time_charge_start;
-		/* Progressively scale up the waiting time (BATTERY_UP_MAX_CHANGE) as
-		 * we approach 100% to prevent premature full charge while the
-		 * PMIC/charger is still pushing current, otherwise jump straight to
-		 * 100% when close enough and status is already full as of BMS */
-		battery_up_max_change *= (cw_bat->capacity + 1 - 95) + (cw_capacity + cw_bat->capacity) / 2 - 95;
-		if (DIV_ROUND_UP(cw_capacity + cw_bat->capacity + 1, 2) >= 98 &&
+		/* Accumulate credits at charge type rate to prevent premature full
+		 * charge as we approach 100% while the PMIC/charger is still pushing
+		 * current but jump straight to 100% when we're close enough and status
+		 * is already full as of BMS */
+		if (((cw_capacity + cw_bat->capacity) >> 1) >= 99 &&
 				cw_bat->status == POWER_SUPPLY_STATUS_FULL) {
 			pr_debug("%s: Fully charged (BMS)\n", __func__);
 			cw_capacity = 100;
+			cw_bat->battery_up_credits = 0;
 			jump_flag = 1;
 		} else {
-			allow_change = (new_sleep_time + new_run_time - capacity_or_aconline_time) / battery_up_max_change;
-			if (allow_change > 0) {
-				cw_capacity = (cw_bat->capacity + 1) <= 100 ? (cw_bat->capacity + 1) : 100;
+			allow_change = (new_sleep_time + new_run_time - capacity_or_aconline_time) / BATTERY_UP_MAX_CHANGE; /* deadline */
+			cw_bat->battery_up_credits += min_t(long, dt_poll_time, BATTERY_UP_MAX_CREDITS / 100)
+                            * (cw_bat->charge_type == POWER_SUPPLY_CHARGE_TYPE_FAST ?
+                                    BATTERY_CREDIT_UP_RATE_FAST : BATTERY_CREDIT_UP_RATE_SLOW); /* milli-% of credit */
+			if (dt_poll_time > 0 && cw_capacity > cw_bat->capacity) {
+				/* Grow the amount of credits faster to keep pace with the SOC readings */
+				cw_bat->battery_up_credits += ((cw_capacity - 1) - cw_bat->capacity) * 100;
+			}
+			pr_debug("%s: allow_change=%d,battery_up_credits=%u,dt_poll_time=%ld,last_poll_time=%lu\n",
+					__func__, allow_change, cw_bat->battery_up_credits, dt_poll_time, cw_bat->last_poll_time);
+			if (allow_change > 0 || cw_bat->battery_up_credits >= BATTERY_UP_MAX_CREDITS) {
+				cw_capacity = min(cw_bat->capacity + 1, 100);
+				cw_bat->battery_up_credits = 0;
 				jump_flag = 1;
 			} else {
 				cw_capacity = cw_bat->capacity;
 			}
 		}
+	} else {
+		cw_bat->battery_up_credits = 0;
 	}
 
 	/* case 3 : avoid battery level jump to CW_BAT */
@@ -852,10 +876,15 @@ static void rk_bat_update_status(struct cw_battery *cw_bat)
 		power_supply_get_property(cw_bat->batt_psy,
 					POWER_SUPPLY_PROP_CHARGING_ENABLED, &ret);
 		is_charging_enabled = (u8)ret.intval;
+
+		power_supply_get_property(cw_bat->batt_psy,
+					POWER_SUPPLY_PROP_CHARGE_TYPE, &ret);
+		cw_bat->charge_type = ret.intval;
 	} else{
 		/* Default to false if the battery power supply is not registered. */
 		pr_debug("battery power supply is not registered\n");
 		status = POWER_SUPPLY_STATUS_UNKNOWN;
+		cw_bat->charge_type = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
 	}
 
 	if (!charge_psy) {
@@ -1417,6 +1446,7 @@ static int cw_bat_probe(struct i2c_client *client, const struct i2c_device_id *i
 
 	cw_bat->suspend_resume_mark = 0;
 	cw_bat->charger_mode = 0;
+	cw_bat->charge_type = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
 	cw_bat->capacity = 0;
 	cw_bat->voltage = 0;
 	cw_bat->status = 0;
